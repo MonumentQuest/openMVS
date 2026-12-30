@@ -47,12 +47,6 @@ using namespace MVS;
 #define TEXOPT_USE_OPENMP
 #endif
 
-// uncomment to use SparseLU for solving the linear systems
-// (should be faster, but not working on old Eigen)
-#if !defined(EIGEN_DEFAULT_TO_ROW_MAJOR) || EIGEN_WORLD_VERSION>3 || (EIGEN_WORLD_VERSION==3 && EIGEN_MAJOR_VERSION>2)
-#define TEXOPT_SOLVER_SPARSELU
-#endif
-
 // method used to try to detect outlier face views
 // (should enable more consistent textures, but it is not working)
 #define TEXOPT_FACEOUTLIER_NA 0
@@ -439,7 +433,7 @@ public:
 
 protected:
 	static void ProcessMask(Image8U& mask, int stripWidth);
-	static void PoissonBlending(const Image32F3& src, Image32F3& dst, const Image8U& mask, float bias=1.f);
+	static void PoissonBlending(const Image32F3& src, Image32F3& dst, const Image8U& mask, float bias=1.f, bool bParallel=false);
 
 
 public:
@@ -712,8 +706,14 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
 	if (fOutlierThreshold > 0) {
 		// try to detect outlier views for each face
 		// (views for which the face is occluded by a dynamic object in the scene, ex. pedestrians)
+		#ifdef TEXOPT_USE_OPENMP
+		#pragma omp parallel for schedule(dynamic, 1024)
+		for (int_t i=0; i<(int_t)facesDatas.size(); ++i)
+			FaceOutlierDetection(facesDatas[(FIndex)i], fOutlierThreshold);
+		#else
 		for (FaceDataArr& faceDatas: facesDatas)
 			FaceOutlierDetection(faceDatas, fOutlierThreshold);
+		#endif
 	}
 	#endif
 	return true;
@@ -1790,76 +1790,61 @@ void MeshTexture::ProcessMask(Image8U& mask, int stripWidth)
 	}
 	#endif
 
-	// compute the set of valid pixels at the border of the texture patch
-	#define ISEMPTY(mask, x,y) (mask(y,x) == empty)
+	// compute the set of valid pixels at the border of the texture patch (flat 2-vector BFS,
+	// avoiding std::unordered_set per-pixel heap allocations; bit-identical to the set version)
 	const int width(mask.width()), height(mask.height());
-	typedef std::unordered_set<ImageRef,std::hash<ImageRef::Base>> PixelSet;
-	PixelSet borderPixels;
+	Image8U orgMask;
+	mask.copyTo(orgMask);
+	std::vector<ImageRef> curRing, nextRing;
 	for (int y=0; y<height; ++y) {
 		for (int x=0; x<width; ++x) {
-			if (ISEMPTY(mask, x,y))
+			if (orgMask(y,x) == empty)
 				continue;
-			// valid border pixels need no invalid neighbors
-			if (x == 0 || x == width - 1 || y == 0 || y == height - 1) {
-				borderPixels.insert(ImageRef(x,y));
-				continue;
+			bool isBorder = (x == 0 || x == width - 1 || y == 0 || y == height - 1);
+			if (!isBorder) {
+				for (int j=-1; j<=1 && !isBorder; ++j)
+					for (int i=-1; i<=1; ++i)
+						if (orgMask(y+j, x+i) == empty) {
+							isBorder = true;
+							break;
+						}
 			}
-			// check the direct neighborhood of all invalid pixels
-			for (int j=-1; j<=1; ++j) {
-				for (int i=-1; i<=1; ++i) {
-					// if the valid pixel has an invalid neighbor...
-					const int xn(x+i), yn(y+j);
-					if (ISINSIDE(xn, 0, width) &&
-						ISINSIDE(yn, 0, height) &&
-						ISEMPTY(mask, xn,yn)) {
-						// add the pixel to the set of valid border pixels
-						borderPixels.insert(ImageRef(x,y));
-						goto CONTINUELOOP;
+			if (isBorder)
+				curRing.emplace_back(x, y);
+		}
+	}
+
+	// iteratively erode stripWidth rings from the border inward
+	for (int s=0; s<stripWidth; ++s) {
+		for (const ImageRef& p : curRing)
+			orgMask(p) = empty;
+		nextRing.clear();
+		for (const ImageRef& p : curRing) {
+			const int x0 = MAXF(p.x - 1, 0), x1 = MINF(p.x + 1, width - 1);
+			const int y0 = MAXF(p.y - 1, 0), y1 = MINF(p.y + 1, height - 1);
+			for (int yn = y0; yn <= y1; ++yn) {
+				for (int xn = x0; xn <= x1; ++xn) {
+					uint8_t& v = orgMask(yn, xn);
+					if (v != empty && v != 3) {
+						v = 3; // queued for next ring
+						nextRing.emplace_back(xn, yn);
 					}
 				}
 			}
-			CONTINUELOOP:;
 		}
+		curRing.swap(nextRing);
 	}
 
-	// iteratively erode all border pixels
-	{
-	Image8U orgMask;
-	mask.copyTo(orgMask);
-	typedef std::vector<ImageRef> PixelVector;
-	for (int s=0; s<stripWidth; ++s) {
-		PixelVector emptyPixels(borderPixels.begin(), borderPixels.end());
-		borderPixels.clear();
-		// mark the new empty pixels as empty in the mask
-		for (PixelVector::const_iterator it=emptyPixels.cbegin(); it!=emptyPixels.cend(); ++it)
-			orgMask(*it) = empty;
-		// find the set of valid pixels at the border of the valid area
-		for (PixelVector::const_iterator it=emptyPixels.cbegin(); it!=emptyPixels.cend(); ++it) {
-			for (int j=-1; j<=1; j++) {
-				for (int i=-1; i<=1; i++) {
-					const int xn(it->x+i), yn(it->y+j);
-					if (ISINSIDE(xn, 0, width) &&
-						ISINSIDE(yn, 0, height) &&
-						!ISEMPTY(orgMask, xn, yn))
-						borderPixels.insert(ImageRef(xn,yn));
-				}
-			}
-		}
-	}
-	#undef ISEMPTY
-
-	// mark all remaining pixels empty in the mask
+	// mark all remaining interior pixels beyond the strip empty in the mask,
+	// and mark the inner boundary ring (curRing) as border
 	for (int y=0; y<height; ++y) {
 		for (int x=0; x<width; ++x) {
 			if (orgMask(y,x) != empty)
 				mask(y,x) = empty;
 		}
 	}
-	}
-
-	// mark all border pixels
-	for (PixelSet::const_iterator it=borderPixels.cbegin(); it!=borderPixels.cend(); ++it)
-		mask(*it) = border;
+	for (const ImageRef& p : curRing)
+		mask(p) = border;
 
 	#if 0
 	// dilate border
@@ -1891,7 +1876,7 @@ inline MeshTexture::Color ColorLaplacian(const Image32F3& img, int i) {
 	return img(i-width) + img(i-1) + img(i+1) + img(i+width) - img(i)*4.f;
 }
 
-void MeshTexture::PoissonBlending(const Image32F3& src, Image32F3& dst, const Image8U& mask, float bias)
+void MeshTexture::PoissonBlending(const Image32F3& src, Image32F3& dst, const Image8U& mask, float bias, bool bParallel)
 {
 	ASSERT(src.width() == mask.width() && src.width() == dst.width());
 	ASSERT(src.height() == mask.height() && src.height() == dst.height());
@@ -1909,69 +1894,182 @@ void MeshTexture::PoissonBlending(const Image32F3& src, Image32F3& dst, const Im
 	const int n(dst.area());
 	const int width(dst.width());
 
-	TImage<MatIdx> indices(dst.size());
-	indices.memset(0xff);
-	MatIdx nnz(0);
-	for (int i = 0; i < n; ++i)
-		if (mask(i) != empty)
-			indices(i) = nnz++;
-	if (nnz <= 0)
+	// Collect interior pixel offsets and build a compact pixel->interior map so the CG working set
+	// is O(nInt) instead of O(dst.area()).
+	std::vector<int> intIdx;
+	intIdx.reserve((size_t)n / 4u + 16u);
+	std::vector<uint32_t> pixToInt((size_t)n, 0u);
+	for (int i = 0; i < n; ++i) {
+		if (mask(i) == interior) {
+			pixToInt[(size_t)i] = (uint32_t)intIdx.size() + 1u;
+			intIdx.push_back(i);
+		}
+	}
+	const size_t nInt(intIdx.size());
+	if (nInt == 0)
 		return;
 
-	Colors coeffB(nnz);
-	CLISTDEF0(MatEntry) coeffA(0, nnz);
-	for (int i = 0; i < n; ++i) {
-		switch (mask(i)) {
-		case border: {
-			const MatIdx idx(indices(i));
-			ASSERT(idx != -1);
-			coeffA.emplace_back(idx, idx, 1.f);
-			coeffB[idx] = (const Color&)dst(i);
-		} break;
-		case interior: {
-			const MatIdx idxUp(indices(i - width));
-			const MatIdx idxLeft(indices(i - 1));
-			const MatIdx idxCenter(indices(i));
-			const MatIdx idxRight(indices(i + 1));
-			const MatIdx idxDown(indices(i + width));
-			// all indices should be either border conditions or part of the optimization
-			ASSERT(idxUp != -1 && idxLeft != -1 && idxCenter != -1 && idxRight != -1 && idxDown != -1);
-			coeffA.emplace_back(idxCenter, idxUp, 1.f);
-			coeffA.emplace_back(idxCenter, idxLeft, 1.f);
-			coeffA.emplace_back(idxCenter, idxCenter,-4.f);
-			coeffA.emplace_back(idxCenter, idxRight, 1.f);
-			coeffA.emplace_back(idxCenter, idxDown, 1.f);
-			// set target coefficient
-			coeffB[idxCenter] = (bias == 1.f ?
-								 ColorLaplacian(src,i) :
-								 ColorLaplacian(src,i)*bias + ColorLaplacian(dst,i)*(1.f-bias));
-		} break;
+	// Compact neighbor table: index 0 is the zero sentinel in pBuf (for Dirichlet border neighbors),
+	// indices 1..nInt correspond to interior pixels 0..nInt-1.
+	std::vector<uint32_t> nbr(nInt * 4u);
+	std::vector<MeshTexture::Color> xBuf(nInt);
+	std::vector<MeshTexture::Color> rBuf(nInt);
+	std::vector<MeshTexture::Color> pBuf(nInt + 1u, MeshTexture::Color(0.f, 0.f, 0.f));
+	std::vector<MeshTexture::Color> ApBuf(nInt);
+	double rr[3] = {0.0, 0.0, 0.0};
+	double bNormSq[3] = {0.0, 0.0, 0.0};
+	for (size_t k = 0; k < nInt; ++k) {
+		const int i = intIdx[k];
+		ASSERT(mask(i - width) != empty && mask(i - 1) != empty &&
+			mask(i + 1) != empty && mask(i + width) != empty);
+		nbr[k*4u + 0u] = pixToInt[(size_t)(i - width)];
+		nbr[k*4u + 1u] = pixToInt[(size_t)(i - 1)];
+		nbr[k*4u + 2u] = pixToInt[(size_t)(i + 1)];
+		nbr[k*4u + 3u] = pixToInt[(size_t)(i + width)];
+		const MeshTexture::Color b = (bias == 1.f ?
+			-ColorLaplacian(src, i) :
+			-(ColorLaplacian(src, i)*bias + ColorLaplacian(dst, i)*(1.f-bias)));
+		const MeshTexture::Color Ax = dst(i)*4.f - dst(i - width) - dst(i - 1) - dst(i + 1) - dst(i + width);
+		const MeshTexture::Color r = b - Ax;
+		xBuf[k] = (const Color&)dst(i);
+		rBuf[k] = r;
+		pBuf[k + 1u] = r;
+		for (int c = 0; c < 3; ++c) {
+			rr[c] += (double)r[c] * (double)r[c];
+			bNormSq[c] += (double)b[c] * (double)b[c];
+		}
+	}
+	pixToInt.clear();
+	pixToInt.shrink_to_fit();
+
+	const double tolSq[3] = {
+		1e-8 * MAXF(1.0, bNormSq[0]),
+		1e-8 * MAXF(1.0, bNormSq[1]),
+		1e-8 * MAXF(1.0, bNormSq[2])
+	};
+	const int maxIter = MAXF((int)nInt, 500);
+	const int_t nIntS((int_t)nInt);
+
+	if (bParallel) {
+		double pAp0 = 0.0, pAp1 = 0.0, pAp2 = 0.0;
+		double rrN0 = 0.0, rrN1 = 0.0, rrN2 = 0.0;
+		float alpha[3] = {0.f, 0.f, 0.f};
+		float beta[3] = {0.f, 0.f, 0.f};
+		bool done = false;
+		#ifdef TEXOPT_USE_OPENMP
+		#pragma omp parallel
+		#endif
+		for (int iter = 0; iter < maxIter; ++iter) {
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp single
+			#endif
+			{
+				done = (rr[0] <= tolSq[0] && rr[1] <= tolSq[1] && rr[2] <= tolSq[2]);
+				pAp0 = pAp1 = pAp2 = 0.0;
+				rrN0 = rrN1 = rrN2 = 0.0;
+			}
+			if (done)
+				break;
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp for schedule(static) reduction(+:pAp0,pAp1,pAp2)
+			#endif
+			for (int_t k = 0; k < nIntS; ++k) {
+				const size_t ks = (size_t)k;
+				const MeshTexture::Color& pc = pBuf[ks + 1u];
+				const uint32_t* const nb = nbr.data() + ks * 4u;
+				const MeshTexture::Color Ap = pc*4.f - pBuf[nb[0]] - pBuf[nb[1]] - pBuf[nb[2]] - pBuf[nb[3]];
+				ApBuf[ks] = Ap;
+				pAp0 += (double)pc[0] * (double)Ap[0];
+				pAp1 += (double)pc[1] * (double)Ap[1];
+				pAp2 += (double)pc[2] * (double)Ap[2];
+			}
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp single
+			#endif
+			{
+				const double pAp[3] = {pAp0, pAp1, pAp2};
+				for (int c = 0; c < 3; ++c)
+					alpha[c] = (rr[c] > tolSq[c] && pAp[c] > 1e-30) ? (float)(rr[c] / pAp[c]) : 0.f;
+			}
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp for schedule(static) reduction(+:rrN0,rrN1,rrN2)
+			#endif
+			for (int_t k = 0; k < nIntS; ++k) {
+				const size_t ks = (size_t)k;
+				MeshTexture::Color& xi = xBuf[ks];
+				const MeshTexture::Color& pc = pBuf[ks + 1u];
+				MeshTexture::Color& rc = rBuf[ks];
+				const MeshTexture::Color& Ap = ApBuf[ks];
+				xi[0] += alpha[0] * pc[0]; rc[0] -= alpha[0] * Ap[0]; rrN0 += (double)rc[0] * (double)rc[0];
+				xi[1] += alpha[1] * pc[1]; rc[1] -= alpha[1] * Ap[1]; rrN1 += (double)rc[1] * (double)rc[1];
+				xi[2] += alpha[2] * pc[2]; rc[2] -= alpha[2] * Ap[2]; rrN2 += (double)rc[2] * (double)rc[2];
+			}
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp single
+			#endif
+			{
+				const double rrNew[3] = {rrN0, rrN1, rrN2};
+				for (int c = 0; c < 3; ++c) {
+					beta[c] = (rrNew[c] > tolSq[c] && rr[c] > 1e-30) ? (float)(rrNew[c] / rr[c]) : 0.f;
+					rr[c] = rrNew[c];
+				}
+			}
+			#ifdef TEXOPT_USE_OPENMP
+			#pragma omp for schedule(static)
+			#endif
+			for (int_t k = 0; k < nIntS; ++k) {
+				const size_t ks = (size_t)k;
+				MeshTexture::Color& pc = pBuf[ks + 1u];
+				const MeshTexture::Color& rc = rBuf[ks];
+				pc[0] = rc[0] + beta[0] * pc[0];
+				pc[1] = rc[1] + beta[1] * pc[1];
+				pc[2] = rc[2] + beta[2] * pc[2];
+			}
+		}
+	} else {
+		for (int iter = 0; iter < maxIter; ++iter) {
+			if (rr[0] <= tolSq[0] && rr[1] <= tolSq[1] && rr[2] <= tolSq[2])
+				break;
+			double pAp[3] = {0.0, 0.0, 0.0};
+			for (size_t k = 0; k < nInt; ++k) {
+				const MeshTexture::Color& pc = pBuf[k + 1u];
+				const uint32_t* const nb = nbr.data() + k * 4u;
+				const MeshTexture::Color Ap = pc*4.f - pBuf[nb[0]] - pBuf[nb[1]] - pBuf[nb[2]] - pBuf[nb[3]];
+				ApBuf[k] = Ap;
+				pAp[0] += (double)pc[0] * (double)Ap[0];
+				pAp[1] += (double)pc[1] * (double)Ap[1];
+				pAp[2] += (double)pc[2] * (double)Ap[2];
+			}
+			float alpha[3];
+			for (int c = 0; c < 3; ++c)
+				alpha[c] = (rr[c] > tolSq[c] && pAp[c] > 1e-30) ? (float)(rr[c] / pAp[c]) : 0.f;
+			double rrNew[3] = {0.0, 0.0, 0.0};
+			for (size_t k = 0; k < nInt; ++k) {
+				MeshTexture::Color& xi = xBuf[k];
+				const MeshTexture::Color& pc = pBuf[k + 1u];
+				MeshTexture::Color& rc = rBuf[k];
+				const MeshTexture::Color& Ap = ApBuf[k];
+				xi[0] += alpha[0] * pc[0]; rc[0] -= alpha[0] * Ap[0]; rrNew[0] += (double)rc[0] * (double)rc[0];
+				xi[1] += alpha[1] * pc[1]; rc[1] -= alpha[1] * Ap[1]; rrNew[1] += (double)rc[1] * (double)rc[1];
+				xi[2] += alpha[2] * pc[2]; rc[2] -= alpha[2] * Ap[2]; rrNew[2] += (double)rc[2] * (double)rc[2];
+			}
+			float beta[3];
+			for (int c = 0; c < 3; ++c) {
+				beta[c] = (rrNew[c] > tolSq[c] && rr[c] > 1e-30) ? (float)(rrNew[c] / rr[c]) : 0.f;
+				rr[c] = rrNew[c];
+			}
+			for (size_t k = 0; k < nInt; ++k) {
+				MeshTexture::Color& pc = pBuf[k + 1u];
+				const MeshTexture::Color& rc = rBuf[k];
+				pc[0] = rc[0] + beta[0] * pc[0];
+				pc[1] = rc[1] + beta[1] * pc[1];
+				pc[2] = rc[2] + beta[2] * pc[2];
+			}
 		}
 	}
 
-	SparseMat A(nnz, nnz);
-	A.setFromTriplets(coeffA.Begin(), coeffA.End());
-	coeffA.Release();
-
-	#ifdef TEXOPT_SOLVER_SPARSELU
-	// use SparseLU factorization
-	// (faster, but not working if EIGEN_DEFAULT_TO_ROW_MAJOR is defined, bug inside Eigen)
-	const Eigen::SparseLU< SparseMat, Eigen::COLAMDOrdering<MatIdx> > solver(A);
-	#else
-	// use BiCGSTAB solver
-	const Eigen::BiCGSTAB< SparseMat, Eigen::IncompleteLUT<float> > solver(A);
-	#endif
-	ASSERT(solver.info() == Eigen::Success);
-	for (int channel=0; channel<3; ++channel) {
-		const Eigen::Map< Eigen::VectorXf, Eigen::Unaligned, Eigen::Stride<0,3> > b(coeffB.front().ptr()+channel, nnz);
-		const Eigen::VectorXf x(solver.solve(b));
-		ASSERT(solver.info() == Eigen::Success);
-		for (int i = 0; i < n; ++i) {
-			const MatIdx index(indices(i));
-			if (index != -1)
-				dst(i)[channel] = x[index];
-		}
-	}
+	for (size_t k = 0; k < nInt; ++k)
+		dst(intIdx[k]) = xBuf[k];
 }
 
 void MeshTexture::LocalSeamLeveling()
@@ -1979,14 +2077,44 @@ void MeshTexture::LocalSeamLeveling()
 	ASSERT(!seamVertices.empty());
 	const unsigned numPatches(texturePatches.size()-1);
 
-	// adjust texture patches locally, so that the border continues smoothly inside the patch
+	// Pre-index seam vertices per patch in ascending seam-vertex order so each patch visits
+	// only its own seam vertices instead of scanning the entire seamVertices array (O(P*S) -> O(S)).
+	std::vector<std::vector<std::pair<uint32_t, uint32_t>>> patchSeamVerts(numPatches);
+	for (uint32_t idxSV = 0; idxSV < (uint32_t)seamVertices.size(); ++idxSV) {
+		const SeamVertex& sv = seamVertices[idxSV];
+		if (sv.patches.size() < 2)
+			continue;
+		for (uint32_t idxVP = 0; idxVP < (uint32_t)sv.patches.size(); ++idxVP) {
+			const uint32_t p = sv.patches[idxVP].idxPatch;
+			ASSERT(p < numPatches);
+			patchSeamVerts[p].emplace_back(idxSV, idxVP);
+		}
+	}
+
+	// Split patches into large (parallelized inside PoissonBlending so a single huge patch
+	// cannot stall the remaining threads) and normal (parallelized across patches, sorted
+	// descending by area). At 1 thread, keep exact index order.
+	std::vector<uint32_t> largePatches;
+	std::vector<uint32_t> smallPatches;
+	smallPatches.reserve(numPatches);
 	#ifdef TEXOPT_USE_OPENMP
-	#pragma omp parallel for schedule(dynamic)
-	for (int i=0; i<(int)numPatches; ++i) {
+	const bool bMultiThread = (omp_get_max_threads() > 1);
 	#else
-	for (unsigned i=0; i<numPatches; ++i) {
+	const bool bMultiThread = false;
 	#endif
-		const uint32_t idxPatch((uint32_t)i);
+	for (uint32_t i = 0; i < numPatches; ++i) {
+		if (bMultiThread && texturePatches[i].rect.area() > 262144)
+			largePatches.push_back(i);
+		else
+			smallPatches.push_back(i);
+	}
+	if (bMultiThread) {
+		std::sort(smallPatches.begin(), smallPatches.end(), [&](uint32_t a, uint32_t b) {
+			return texturePatches[a].rect.area() > texturePatches[b].rect.area();
+		});
+	}
+
+	auto processPatch = [&](const uint32_t idxPatch, bool bParallelCG) {
 		const TexturePatch& texturePatch = texturePatches[idxPatch];
 		// extract image
 		const Image8U3& image0(images[texturePatch.label].image);
@@ -2011,13 +2139,9 @@ void MeshTexture::LocalSeamLeveling()
 		// render the patch border meeting neighbor patches
 		const Sampler sampler;
 		const TexCoord offset(texturePatch.rect.tl());
-		for (const SeamVertex& seamVertex0: seamVertices) {
-			if (seamVertex0.patches.size() < 2)
-				continue;
-			const uint32_t idxVertPatch0(seamVertex0.patches.Find(idxPatch));
-			if (idxVertPatch0 == SeamVertex::Patches::NO_INDEX)
-				continue;
-			const SeamVertex::Patch& patch0 = seamVertex0.patches[idxVertPatch0];
+		for (const auto& svEntry: patchSeamVerts[idxPatch]) {
+			const SeamVertex& seamVertex0 = seamVertices[svEntry.first];
+			const SeamVertex::Patch& patch0 = seamVertex0.patches[svEntry.second];
 			const TexCoord p0(patch0.proj - offset);
 			// for each edge of this vertex belonging to this patch...
 			for (const SeamVertex::Patch::Edge& edge0: patch0.edges) {
@@ -2081,7 +2205,7 @@ void MeshTexture::LocalSeamLeveling()
 		// keep only the exterior tripe of the given size
 		ProcessMask(mask, 20);
 		// compute texture patch blending
-		PoissonBlending(imageOrg, image, mask);
+		PoissonBlending(imageOrg, image, mask, 1.f, bParallelCG);
 		// apply color correction to the patch image
 		cv::Mat imagePatch(image0(texturePatch.rect));
 		for (int r=0; r<image.rows; ++r) {
@@ -2094,7 +2218,19 @@ void MeshTexture::LocalSeamLeveling()
 					v[p] = (uint8_t)CLAMP(ROUND2INT(a[p]*255.f), 0, 255);
 			}
 		}
-	}
+	};
+
+	// adjust texture patches locally, so that the border continues smoothly inside the patch
+	for (uint32_t idxPatch : largePatches)
+		processPatch(idxPatch, true);
+	#ifdef TEXOPT_USE_OPENMP
+	#pragma omp parallel for schedule(dynamic)
+	for (int ord=0; ord<(int)smallPatches.size(); ++ord)
+		processPatch(smallPatches[(size_t)ord], false);
+	#else
+	for (uint32_t idxPatch : smallPatches)
+		processPatch(idxPatch, false);
+	#endif
 }
 
 #if TEXOPT_GROUP_PATCHES == 1

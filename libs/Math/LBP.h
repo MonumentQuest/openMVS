@@ -65,15 +65,81 @@ protected:
 		std::vector<EdgeID> incomingEdges;
 	};
 
+	struct InEdge {
+		NodeID from;
+		size_t msgs;
+	};
+	struct OutEdge {
+		NodeID to;
+		EnergyType weight;
+		size_t msgs;
+	};
+
 	std::vector<DirectedEdge> edges;
 	std::vector<Node> nodes;
 	// the messages of every directed edge in two flat buffers (one value per label of its target
 	// node), allocated once the labels are final, at the first optimization
 	std::vector<EnergyType> oldMsgs, newMsgs;
+	// flat CSR views of nodes' labels, data costs, and incident edges built once at first Optimize()
+	std::vector<size_t> nodeLabelOff, nodeInOff, nodeOutOff;
+	std::vector<LabelID> allLabels;
+	std::vector<EnergyType> allDataCosts;
+	std::vector<InEdge> allInEdges;
+	std::vector<OutEdge> allOutEdges;
 	FncSmoothCost fncSmoothCost = NULL;
 	// >= 0 when fncSmoothCost is the Potts model with this cost (0 for two equal labels other than
 	// label 0, pottsCost otherwise): the messages then take O(labels) instead of O(labels^2)
 	EnergyType pottsCost = -1;
+
+	void BuildFlatTables() {
+		const size_t nNodes = nodes.size();
+		size_t numMsgs = 0;
+		for (DirectedEdge& edge: edges) {
+			edge.msgs = numMsgs;
+			numMsgs += nodes[edge.nodeID2].labels.size();
+		}
+		oldMsgs.assign(numMsgs, EnergyType(0));
+		newMsgs.assign(numMsgs, EnergyType(0));
+
+		nodeLabelOff.resize(nNodes + 1);
+		nodeInOff.resize(nNodes + 1);
+		size_t totalLabels = 0, totalIn = 0;
+		for (size_t u = 0; u < nNodes; ++u) {
+			nodeLabelOff[u] = totalLabels;
+			totalLabels += nodes[u].labels.size();
+			nodeInOff[u] = totalIn;
+			totalIn += nodes[u].incomingEdges.size();
+		}
+		nodeLabelOff[nNodes] = totalLabels;
+		nodeInOff[nNodes] = totalIn;
+
+		allLabels.resize(totalLabels);
+		allDataCosts.resize(totalLabels);
+		allInEdges.resize(totalIn);
+		for (size_t u = 0; u < nNodes; ++u) {
+			const Node& node = nodes[u];
+			const size_t lOff = nodeLabelOff[u];
+			for (size_t k = 0; k < node.labels.size(); ++k) {
+				allLabels[lOff + k] = node.labels[k];
+				allDataCosts[lOff + k] = node.dataCosts[k];
+			}
+			const size_t iOff = nodeInOff[u];
+			for (size_t k = 0; k < node.incomingEdges.size(); ++k) {
+				const DirectedEdge& e = edges[node.incomingEdges[k]];
+				allInEdges[iOff + k] = {e.nodeID1, e.msgs};
+			}
+		}
+
+		nodeOutOff.assign(nNodes + 1, 0);
+		for (const DirectedEdge& e: edges)
+			++nodeOutOff[e.nodeID1 + 1];
+		for (size_t u = 0; u < nNodes; ++u)
+			nodeOutOff[u + 1] += nodeOutOff[u];
+		allOutEdges.resize(edges.size());
+		std::vector<size_t> cursor(nodeOutOff.begin(), nodeOutOff.begin() + nNodes);
+		for (const DirectedEdge& e: edges)
+			allOutEdges[cursor[e.nodeID1]++] = {e.nodeID2, e.weight, e.msgs};
+	}
 
 public:
 	LBPInference() {}
@@ -141,118 +207,147 @@ public:
 	}
 
 	void Optimize(unsigned num_iterations) {
-		if (oldMsgs.empty()) {
-			size_t numMsgs(0);
-			for (DirectedEdge& edge: edges) {
-				edge.msgs = numMsgs;
-				numMsgs += nodes[edge.nodeID2].labels.size();
-			}
-			oldMsgs.assign(numMsgs, EnergyType(0));
-			newMsgs.assign(numMsgs, EnergyType(0));
-		}
+		if (oldMsgs.empty())
+			BuildFlatTables();
+		const int_t nNodes((int_t)nodes.size());
 		for (unsigned i = 0; i < num_iterations; ++i) {
-			#ifdef LBP_USE_OPENMP
-			#pragma omp parallel for
-			#endif
-			for (int_t edgeID = 0; edgeID < (int_t)edges.size(); ++edgeID) {
-				DirectedEdge& edge = edges[edgeID];
-				const std::vector<LabelID>& labels1 = nodes[edge.nodeID1].labels;
-				const std::vector<LabelID>& labels2 = nodes[edge.nodeID2].labels;
-				if (pottsCost >= 0) {
-					// Potts: the energy of sending label k is the same for every receiving label but
-					// k's own, which costs the smoothness less; with E0/E1 the energies of k at
-					// smoothness 0/pottsCost (summed in the generic loop's order, so the messages
-					// are bit-identical), the message of label j is min(E0[k=j], min_k E1[k]):
-					// E0[k] <= E1[k] makes the excluded E1[k=j] irrelevant; the k of label j is
-					// found in a table indexed by label (1 + k, 0 for a label node1 lacks)
-					const Node& node1 = nodes[edge.nodeID1];
-					thread_local std::vector<EnergyType> e0, e1;
+			if (pottsCost >= 0) {
+				// Potts: the energy of sending label k is the same for every receiving label but
+				// k's own, which costs the smoothness less; with E0/E1 the energies of k at
+				// smoothness 0/pottsCost (summed in the generic loop's order, so the messages
+				// are bit-identical), the message of label j is min(E0[k=j], min_k E1[k]):
+				// E0[k] <= E1[k] makes the excluded E1[k=j] irrelevant; the k of label j is
+				// found in a table indexed by label (1 + k, 0 for a label node1 lacks)
+				// Iterate by source node u so labelSlots and incoming edges of u are
+				// built/cached once for all outgoing edges of u, and normalize each outgoing
+				// message vector immediately (exact same arithmetic and order as the edge loop).
+				#ifdef LBP_USE_OPENMP
+				#pragma omp parallel for schedule(dynamic, 256)
+				#endif
+				for (int_t u = 0; u < nNodes; ++u) {
+					const size_t outBegin = nodeOutOff[(size_t)u];
+					const size_t outEnd = nodeOutOff[(size_t)u + 1];
+					if (outBegin == outEnd)
+						continue;
+					const size_t l1Begin = nodeLabelOff[(size_t)u];
+					const size_t nL1 = nodeLabelOff[(size_t)u + 1] - l1Begin;
+					const LabelID* const labels1 = allLabels.data() + l1Begin;
+					const EnergyType* const dataCosts1 = allDataCosts.data() + l1Begin;
+					const size_t inBegin = nodeInOff[(size_t)u];
+					const size_t inEnd = nodeInOff[(size_t)u + 1];
+
+					thread_local std::vector<EnergyType> e0;
 					thread_local std::vector<uint32_t> labelSlots;
-					e0.resize(labels1.size());
-					e1.resize(labels1.size());
-					EnergyType minE1(std::numeric_limits<EnergyType>::max());
-					for (size_t k = 0; k < labels1.size(); ++k) {
-						const LabelID label1(labels1[k]);
+					e0.resize(nL1);
+					for (size_t k = 0; k < nL1; ++k) {
+						const LabelID label1 = labels1[k];
 						if (labelSlots.size() <= label1)
-							labelSlots.resize(label1+1, 0);
+							labelSlots.resize(label1 + 1, 0);
 						ASSERT(labelSlots[label1] == 0); // a node's labels are distinct
-						labelSlots[label1] = uint32_t(k+1);
-						EnergyType energy0(node1.dataCosts[k] + EnergyType(0) * edge.weight);
-						EnergyType energy1(node1.dataCosts[k] + pottsCost * edge.weight);
-						for (EdgeID idxIncomingEdge: node1.incomingEdges) {
-							const DirectedEdge& pre_edge = edges[idxIncomingEdge];
-							if (pre_edge.nodeID1 == edge.nodeID2)
-								continue;
-							energy0 += oldMsgs[pre_edge.msgs+k];
-							energy1 += oldMsgs[pre_edge.msgs+k];
-						}
-						e0[k] = energy0;
-						e1[k] = energy1;
-						if (minE1 > energy1)
-							minE1 = energy1;
+						labelSlots[label1] = uint32_t(k + 1);
 					}
-					for (size_t j = 0; j < labels2.size(); ++j) {
-						const LabelID label2(labels2[j]);
-						EnergyType minEnergy(minE1);
-						if (label2 != 0 && label2 < labelSlots.size() && labelSlots[label2] != 0) {
-							const EnergyType energy0(e0[labelSlots[label2]-1]);
-							if (minEnergy > energy0)
-								minEnergy = energy0;
+
+					for (size_t oeIdx = outBegin; oeIdx < outEnd; ++oeIdx) {
+						const OutEdge& oe = allOutEdges[oeIdx];
+						const NodeID v = oe.to;
+						const EnergyType w = oe.weight;
+						EnergyType minE1(std::numeric_limits<EnergyType>::max());
+						for (size_t k = 0; k < nL1; ++k) {
+							EnergyType energy0(dataCosts1[k] + EnergyType(0) * w);
+							EnergyType energy1(dataCosts1[k] + pottsCost * w);
+							for (size_t ie = inBegin; ie < inEnd; ++ie) {
+								const InEdge& pre = allInEdges[ie];
+								if (pre.from == v)
+									continue;
+								const EnergyType m = oldMsgs[pre.msgs + k];
+								energy0 += m;
+								energy1 += m;
+							}
+							e0[k] = energy0;
+							if (minE1 > energy1)
+								minE1 = energy1;
 						}
-						newMsgs[edge.msgs+j] = minEnergy;
+						const size_t l2Begin = nodeLabelOff[v];
+						const size_t nL2 = nodeLabelOff[v + 1] - l2Begin;
+						const LabelID* const labels2 = allLabels.data() + l2Begin;
+						EnergyType* const outMsgs = newMsgs.data() + oe.msgs;
+						EnergyType minMsg(std::numeric_limits<EnergyType>::max());
+						for (size_t j = 0; j < nL2; ++j) {
+							const LabelID label2 = labels2[j];
+							EnergyType minEnergy(minE1);
+							if (label2 != 0 && label2 < labelSlots.size() && labelSlots[label2] != 0) {
+								const EnergyType energy0(e0[labelSlots[label2] - 1]);
+								if (minEnergy > energy0)
+									minEnergy = energy0;
+							}
+							outMsgs[j] = minEnergy;
+							if (minMsg > minEnergy)
+								minMsg = minEnergy;
+						}
+						for (size_t j = 0; j < nL2; ++j)
+							outMsgs[j] -= minMsg;
 					}
-					for (const LabelID label1: labels1)
-						labelSlots[label1] = 0;
-					continue;
+
+					for (size_t k = 0; k < nL1; ++k)
+						labelSlots[labels1[k]] = 0;
 				}
-				for (size_t j = 0; j < labels2.size(); ++j) {
-					const LabelID label2(labels2[j]);
-					EnergyType minEnergy(std::numeric_limits<EnergyType>::max());
-					for (size_t k = 0; k < labels1.size(); ++k) {
-						const LabelID label1(labels1[k]);
-						EnergyType energy(nodes[edge.nodeID1].dataCosts[k] + fncSmoothCost(edge.nodeID1, edge.nodeID2, label1, label2) * edge.weight);
-						for (EdgeID idxIncomingEdge: nodes[edge.nodeID1].incomingEdges) {
-							const DirectedEdge& pre_edge = edges[idxIncomingEdge];
-							if (pre_edge.nodeID1 == edge.nodeID2)
-								continue;
-							energy += oldMsgs[pre_edge.msgs+k];
+			} else {
+				#ifdef LBP_USE_OPENMP
+				#pragma omp parallel for
+				#endif
+				for (int_t edgeID = 0; edgeID < (int_t)edges.size(); ++edgeID) {
+					const DirectedEdge& edge = edges[edgeID];
+					const size_t l1Begin = nodeLabelOff[edge.nodeID1];
+					const size_t nL1 = nodeLabelOff[edge.nodeID1 + 1] - l1Begin;
+					const size_t l2Begin = nodeLabelOff[edge.nodeID2];
+					const size_t nL2 = nodeLabelOff[edge.nodeID2 + 1] - l2Begin;
+					const size_t inBegin = nodeInOff[edge.nodeID1];
+					const size_t inEnd = nodeInOff[edge.nodeID1 + 1];
+					EnergyType* const outMsgs = newMsgs.data() + edge.msgs;
+					EnergyType minMsg(std::numeric_limits<EnergyType>::max());
+					for (size_t j = 0; j < nL2; ++j) {
+						const LabelID label2 = allLabels[l2Begin + j];
+						EnergyType minEnergy(std::numeric_limits<EnergyType>::max());
+						for (size_t k = 0; k < nL1; ++k) {
+							const LabelID label1 = allLabels[l1Begin + k];
+							EnergyType energy(allDataCosts[l1Begin + k] + fncSmoothCost(edge.nodeID1, edge.nodeID2, label1, label2) * edge.weight);
+							for (size_t ie = inBegin; ie < inEnd; ++ie) {
+								const InEdge& pre = allInEdges[ie];
+								if (pre.from == edge.nodeID2)
+									continue;
+								energy += oldMsgs[pre.msgs + k];
+							}
+							if (minEnergy > energy)
+								minEnergy = energy;
 						}
-						if (minEnergy > energy)
-							minEnergy = energy;
+						outMsgs[j] = minEnergy;
+						if (minMsg > minEnergy)
+							minMsg = minEnergy;
 					}
-					newMsgs[edge.msgs+j] = minEnergy;
+					for (size_t j = 0; j < nL2; ++j)
+						outMsgs[j] -= minMsg;
 				}
 			}
 			newMsgs.swap(oldMsgs);
-			#ifdef LBP_USE_OPENMP
-			#pragma omp parallel for
-			#endif
-			for (int_t edgeID = 0; edgeID < (int_t)edges.size(); ++edgeID) {
-				const DirectedEdge& edge = edges[edgeID];
-				EnergyType* const msgs(oldMsgs.data()+edge.msgs);
-				const size_t numLabels(nodes[edge.nodeID2].labels.size());
-				EnergyType minMsg(std::numeric_limits<EnergyType>::max());
-				for (size_t j = 0; j < numLabels; ++j)
-					if (minMsg > msgs[j])
-						minMsg = msgs[j];
-				for (size_t j = 0; j < numLabels; ++j)
-					msgs[j] -= minMsg;
-			}
 		}
 		#ifdef LBP_USE_OPENMP
 		#pragma omp parallel for
 		#endif
-		for (int_t nodeID = 0; nodeID < (int_t)nodes.size(); ++nodeID) {
+		for (int_t nodeID = 0; nodeID < nNodes; ++nodeID) {
 			Node& node = nodes[nodeID];
+			const size_t lBegin = nodeLabelOff[(size_t)nodeID];
+			const size_t nL = nodeLabelOff[(size_t)nodeID + 1] - lBegin;
+			const size_t inBegin = nodeInOff[(size_t)nodeID];
+			const size_t inEnd = nodeInOff[(size_t)nodeID + 1];
 			EnergyType minEnergy(std::numeric_limits<EnergyType>::max());
-			for (size_t j = 0; j < node.labels.size(); ++j) {
-				EnergyType energy(node.dataCosts[j]);
-				for (EdgeID idxIncomingEdge: node.incomingEdges)
-					energy += oldMsgs[edges[idxIncomingEdge].msgs+j];
+			for (size_t j = 0; j < nL; ++j) {
+				EnergyType energy(allDataCosts[lBegin + j]);
+				for (size_t ie = inBegin; ie < inEnd; ++ie)
+					energy += oldMsgs[allInEdges[ie].msgs + j];
 				if (minEnergy > energy) {
 					minEnergy = energy;
-					node.label = node.labels[j];
-					node.dataCost = node.dataCosts[j];
+					node.label = allLabels[lBegin + j];
+					node.dataCost = allDataCosts[lBegin + j];
 				}
 			}
 		}
